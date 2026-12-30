@@ -126,6 +126,8 @@ td.num,th.num{text-align:right}
 .sem-critico{color:var(--critico);background:#FBEBE3}
 .sem-vencido{color:var(--vencido);background:#F7E4E1}
 .sem-normal{color:var(--vigente);background:#E7F4EC}
+.sem-sin_fecha{color:#5A6472;background:#EDEFF2}
+.msg.aviso{background:#EDEFF2;color:#49525E}
 .sem-bajo{color:var(--alerta);background:#FBF2DB}
 .sem-agotado{color:var(--vencido);background:#F7E4E1}
 tr.row-critico td:first-child{box-shadow:inset 3px 0 0 var(--critico)}
@@ -310,8 +312,11 @@ const rol = () => ME ? ME.rol : '';
 const puede = lista => lista.includes(rol());
 const MESES = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 
-const SEM_LAB = { vigente: 'Vigente', proximo: 'Más de 90 días', alerta: 'Caduca en 90 días', critico: 'Caduca en 30 días', vencido: 'Vencido' };
-const SEM_COL = { vigente: '#1E8E5A', proximo: '#6F9A2F', alerta: '#C08A00', critico: '#D1602E', vencido: '#9B2C20' };
+const dLab = (d, corto) => d == null ? 'Sin fecha'
+  : d < 0 ? (corto ? 'Vencido' : 'Vencido hace ' + Math.abs(d) + ' d')
+  : d + (corto ? ' d' : ' días');
+const SEM_LAB = { vigente: 'Vigente', proximo: 'Más de 90 días', alerta: 'Caduca en 90 días', critico: 'Caduca en 30 días', vencido: 'Vencido', sin_fecha: 'Sin fecha registrada' };
+const SEM_COL = { vigente: '#1E8E5A', proximo: '#6F9A2F', alerta: '#C08A00', critico: '#D1602E', vencido: '#9B2C20', sin_fecha: '#8C96A8' };
 const EST_LAB = { normal: 'Normal', bajo: 'Bajo mínimo', agotado: 'Agotado' };
 const ROL_LAB = { admin: 'Administrador', gerente: 'Gerencia', farmacia: 'Responsable de farmacia', auxiliar: 'Auxiliar de farmacia', licenciada: 'Licenciada de servicio' };
 const PALETA = ['#0E6B5A', '#C08A00', '#3E7CB1', '#9B2C20', '#6F9A2F', '#7A5C99', '#D1602E', '#2E8B8B', '#A0522D', '#4A5C55'];
@@ -539,15 +544,17 @@ function tabla(cols, filas) {
    desde la matriz de farmacia. Objetivo: 3 meses de consumo + 1 de
    seguridad, redondeado a cajas completas y descontando la bodega.
    ============================================================ */
-const MESES_OBJETIVO = 3, MESES_SEGURIDAD = 1, VENTANA = 12;
+const MESES_OBJETIVO = 4, MESES_SEGURIDAD = 1, VENTANA = 12;
+/* Los n meses completos anteriores. El mes en curso queda fuera: contarlo a
+   medias bajaría el promedio, que es el criterio del propio comité. */
 function clavesMes(n) {
   const k = [], f = new Date(); f.setDate(1);
-  for (let i = n - 1; i >= 0; i--) { const d = new Date(f); d.setMonth(f.getMonth() - i); k.push(d.toISOString().slice(0, 7)); }
+  for (let i = n; i >= 1; i--) { const d = new Date(f); d.setMonth(f.getMonth() - i); k.push(d.toISOString().slice(0, 7)); }
   return k;
 }
 async function analisis(forzar) {
   if (ANALISIS && !forzar) return ANALISIS;
-  const claves = clavesMes(VENTANA), desde = claves[0] + '-01';
+  const claves = clavesMes(VENTANA), desde = claves[0] + '-01', hasta = claves[claves.length - 1] + '-32';
   const [mv, st, lo, hi, ct] = await Promise.all([
     sb.from('movimientos').select('medicamento_id,cantidad,creado_en').eq('tipo', 'EGRESO').gte('creado_en', desde),
     sb.from('v_stock').select('*').eq('activo', true),
@@ -559,6 +566,7 @@ async function analisis(forzar) {
   const sis = {}, his = {};
   (mv.data || []).forEach(m => {
     const k = m.creado_en.slice(0, 7);
+    if (k > hasta.slice(0, 7)) return;   // el mes en curso no promedia
     (sis[m.medicamento_id] = sis[m.medicamento_id] || {})[k] = (sis[m.medicamento_id][k] || 0) + Math.abs(m.cantidad);
   });
   (hi.data || []).forEach(h => {
@@ -568,13 +576,23 @@ async function analisis(forzar) {
   const ultimo = {};
   (lo.data || []).slice().sort((a, b) => (a.creado_en || '') < (b.creado_en || '') ? -1 : 1)
     .forEach(l => { if (Number(l.precio_unitario) > 0) ultimo[l.medicamento_id] = Number(l.precio_unitario); });
+  /* Las cotizaciones se guardan por periodo. El mejor proveedor sale del
+     periodo más reciente de cada medicamento: un precio de hace meses ya no
+     sirve para decidir la compra. El historial completo queda en la lista. */
   const cotiza = {};
   (ct.data || []).forEach(c => {
     const p = Number(c.precio_unitario) * (1 + Number(c.iva_pct || 0) / 100);
-    const o = cotiza[c.medicamento_id] = cotiza[c.medicamento_id] || { lista: [], mejor: null };
-    const fila = { proveedor: c.proveedores ? c.proveedores.nombre : '—', precio: p, lista: Number(c.precio_unitario), iva: Number(c.iva_pct || 0), cantidad: c.cantidad, periodo: c.periodo };
+    const o = cotiza[c.medicamento_id] = cotiza[c.medicamento_id] || { lista: [], mejor: null, ultimo: null };
+    const fila = { proveedor: c.proveedores ? c.proveedores.nombre : '—', precio: p,
+      lista: Number(c.precio_unitario), iva: Number(c.iva_pct || 0), cantidad: c.cantidad,
+      periodo: c.periodo, fecha: c.creado_en || '' };
     o.lista.push(fila);
-    if (!o.mejor || p < o.mejor.precio) o.mejor = fila;
+    if (!o.ultimo || fila.fecha > o.ultimo) o.ultimo = fila.fecha;
+  });
+  Object.values(cotiza).forEach(o => {
+    o.periodo_vigente = (o.lista.find(f => f.fecha === o.ultimo) || {}).periodo || null;
+    o.vigentes = o.lista.filter(f => f.periodo === o.periodo_vigente);
+    o.vigentes.forEach(f => { if (!o.mejor || f.precio < o.mejor.precio) o.mejor = f; });
   });
   let conDatos = new Set();
   const filas = stock.map(s => {
@@ -598,7 +616,9 @@ async function analisis(forzar) {
       comprar, costo_unit: costo, costo_compra: +(cajas * costo).toFixed(2),
       mejor_proveedor: cot && cot.mejor ? cot.mejor.proveedor : null,
       mejor_precio: cot && cot.mejor ? cot.mejor.precio : null,
-      cotizaciones: cot ? cot.lista : [],
+      cotizaciones: cot ? cot.vigentes : [],
+      historial_precios: cot ? cot.lista : [],
+      periodo_cotizacion: cot ? cot.periodo_vigente : null,
       prioridad: s.stock === 0 ? -1 : cobertura
     };
   });
@@ -621,13 +641,15 @@ async function vDashboard() {
     sb.from('despachos').select('id,valor_total,creado_en,servicio_id').gte('creado_en', desde),
     sb.rpc('consumo_por_servicio', { p_desde: desde, p_hasta: hoy() })]);
   const lotes = lt.data || [], desp = (dp.data || []).filter(d => !d.anulado), cons = cs.data || [];
-  const bandas = { vigente: 0, proximo: 0, alerta: 0, critico: 0, vencido: 0 };
+  const bandas = { vigente: 0, proximo: 0, alerta: 0, critico: 0, vencido: 0, sin_fecha: 0 };
   lotes.forEach(l => bandas[l.semaforo] += Number(l.valor || 0));
   const total = Object.values(bandas).reduce((a, b) => a + b, 0);
   const comprar = an.filas.filter(f => f.comprar).sort((a, b) => a.prioridad - b.prioridad);
   const invComprar = comprar.reduce((a, f) => a + f.costo_compra, 0);
-  const porCaducar = lotes.filter(l => l.dias_para_caducar >= 0 && l.dias_para_caducar <= 90);
-  const vencidos = lotes.filter(l => l.dias_para_caducar < 0);
+  const sinFecha = lotes.filter(l => l.semaforo === 'sin_fecha').length;
+  const sinUnid = lotes.filter(l => l.semaforo === 'sin_fecha').reduce((a, l) => a + l.cantidad_disponible, 0);
+  const porCaducar = lotes.filter(l => l.dias_para_caducar != null && l.dias_para_caducar >= 0 && l.dias_para_caducar <= 90);
+  const vencidos = lotes.filter(l => l.dias_para_caducar != null && l.dias_para_caducar < 0);
   const valorDesp = desp.reduce((a, d) => a + Number(d.valor_total || 0), 0);
 
   $('#view').innerHTML = head('Estado de la bodega', 'Valor del inventario disponible repartido según los días que le quedan a cada lote, y la compra que el consumo real sugiere para este mes.',
@@ -635,17 +657,23 @@ async function vDashboard() {
     `<div class="bodega">
       <div class="top"><div class="total">${money(total)}</div>
         <div class="muted">en ${num(lotes.length)} lotes de ${num(an.filas.filter(f => f.stock > 0).length)} medicamentos</div></div>
-      <div class="bar">${['vigente', 'proximo', 'alerta', 'critico', 'vencido'].map(k =>
+      <div class="bar">${['vigente', 'proximo', 'alerta', 'critico', 'vencido', 'sin_fecha'].map(k =>
       bandas[k] > 0 ? `<i style="width:${(bandas[k] / (total || 1) * 100).toFixed(2)}%;background:${SEM_COL[k]}" title="${SEM_LAB[k]}: ${money(bandas[k])}"></i>` : '').join('')}</div>
-      <div class="leg">${['vigente', 'proximo', 'alerta', 'critico', 'vencido'].map(k =>
+      <div class="leg">${['vigente', 'proximo', 'alerta', 'critico', 'vencido', 'sin_fecha'].map(k =>
         `<span><em style="background:${SEM_COL[k]}"></em>${SEM_LAB[k]} <b>${money(bandas[k])}</b></span>`).join('')}</div>
     </div>
     <div class="grid g4" style="margin-top:14px">
       ${kpi('Requieren compra', comprar.length, 'según consumo y mínimos', comprar.length ? 'var(--critico)' : '')}
       ${kpi('Inversión sugerida', money(invComprar), `${MESES_OBJETIVO} meses + ${MESES_SEGURIDAD} de seguridad`)}
       ${kpi('Caducan en 90 días', porCaducar.length, 'lotes en observación')}
-      ${kpi('Vencidos en bodega', vencidos.length, vencidos.length ? 'dar de baja' : 'ninguno', vencidos.length ? 'var(--vencido)' : '')}
+      ${sinFecha ? kpi('Lotes sin caducidad', sinFecha, 'registrar en el conteo físico', '#8C96A8')
+        : kpi('Vencidos en bodega', vencidos.length, vencidos.length ? 'dar de baja' : 'ninguno', vencidos.length ? 'var(--vencido)' : '')}
     </div>
+    ${sinFecha ? `<div class="msg aviso" style="margin-top:14px">
+      <b>${num(sinUnid)} unidades todavía no tienen fecha de caducidad registrada</b>, en ${num(sinFecha)} lote(s).
+      Entraron con el saldo del consolidado, que da una cantidad por medicamento sin desglose por lote.
+      El semáforo empieza a funcionar para cada uno en cuanto se registre su lote y su fecha, desde
+      <b>Stock → Lotes → Ajustar</b> o con el ingreso de la próxima factura.</div>` : ''}
     <div class="card" style="margin-top:14px"><div class="hd"><h2>Reposición urgente</h2>
       <span class="mini">Promedio de ${an.meses} mes(es) con registro · objetivo ${MESES_OBJETIVO} meses + ${MESES_SEGURIDAD} de seguridad</span>
       <div class="actions"><button class="btn sm" onclick="excelCompras()">Descargar Excel</button><button class="btn sm" onclick="go('stock')">Ver todo</button></div></div>
@@ -662,9 +690,9 @@ async function vDashboard() {
     <div class="grid g2" style="margin-top:14px">
       <div class="card"><div class="hd"><h2>Próximos a caducar</h2><div class="actions"><button class="btn sm" onclick="go('caducidades')">Ver todo</button></div></div>
         <div class="tw">${porCaducar.length || vencidos.length ? tabla(['Medicamento', 'Lote', 'Caduca', 'Unidades'],
-        [...vencidos, ...porCaducar].sort((a, b) => a.dias_para_caducar - b.dias_para_caducar).slice(0, 8).map(l =>
+        [...vencidos, ...porCaducar].sort((a, b) => (a.dias_para_caducar ?? 1e9) - (b.dias_para_caducar ?? 1e9)).slice(0, 8).map(l =>
           [`<b>${esc(l.nombre_comercial)}</b><div class="mini">${esc(l.principio_activo)}</div>`, esc(l.lote),
-          `${fdate(l.fecha_caducidad)}<div><span class="chip sem-${l.semaforo}">${l.dias_para_caducar < 0 ? 'Vencido' : l.dias_para_caducar + ' días'}</span></div>`,
+          `${fdate(l.fecha_caducidad)}<div><span class="chip sem-${l.semaforo}">${dLab(l.dias_para_caducar)}</span></div>`,
           `<td class="num">${num(l.cantidad_disponible)}</td>`]))
         : vacio('Todo vigente', 'Ningún lote caduca en los próximos 90 días.')}</div></div>
       <div class="card"><div class="hd"><h2>Consumo por servicio · 30 días</h2><div class="actions"><button class="btn sm" onclick="go('reportes')">Analizar</button></div></div>
@@ -681,18 +709,20 @@ async function revisarCaducidades() {
 }
 async function excelCompras() {
   const an = await analisis();
-  const f = an.filas.filter(x => x.comprar).sort((a, b) => a.prioridad - b.prioridad);
-  if (!f.length) return toast('No hay medicamentos que comprar este mes.', '');
+  const f = an.filas.filter(x => x.cajas > 0).sort((a, b) => a.prioridad - b.prioridad);
+  if (!f.length) return toast('No hay medicamentos bajo el objetivo de cobertura.', '');
   excel('orden_de_compra', 'Propuesta de compra del mes · FarmaciaHH',
-    ['Código', 'Nombre comercial', 'Nombre oficial', 'Presentación', 'Unidades por caja', 'Stock actual', 'Stock mínimo',
+    ['Código', 'Nombre comercial', 'Laboratorio', 'Presentación', 'Unidades por caja', 'Stock actual', 'Stock mínimo',
       'Consumo mensual promedio', 'Cobertura (meses)', 'Cantidad a comprar', 'Costo unitario', 'Costo estimado',
-      'Mejor proveedor', 'Mejor precio con IVA', 'Motivo'],
-    f.map(x => [x.codigo || '', x.nombre_comercial, x.nombre_oficial || '', x.presentacion || '', x.empaque,
+      'Mejor proveedor', 'Mejor precio con IVA', 'Prioridad'],
+    f.map(x => [x.codigo || '', x.nombre_comercial, x.laboratorio || '', x.presentacion || '', x.empaque,
       x.stock, x.stock_minimo, +x.prom.toFixed(1), x.prom > 0 ? +x.cobertura.toFixed(1) : '—', x.cajas,
       +x.costo_unit.toFixed(4), +x.costo_compra.toFixed(2), x.mejor_proveedor || '',
-      x.mejor_precio ? +x.mejor_precio.toFixed(4) : '', x.stock === 0 ? 'Agotado' : 'Bajo mínimo o cobertura menor a un mes']),
+      x.mejor_precio ? +x.mejor_precio.toFixed(4) : '',
+      x.stock === 0 ? 'Agotado' : x.comprar ? 'Bajo mínimo o menos de un mes' : 'Bajo el objetivo de cobertura']),
     `objetivo ${MESES_OBJETIVO} meses + ${MESES_SEGURIDAD} de seguridad · promedio sobre ${an.meses} mes(es) con registro`);
-  toast('Excel generado con ' + f.length + ' medicamentos.', 'ok');
+  toast('Excel generado con ' + f.length + ' medicamentos bajo el objetivo (' +
+    f.filter(x => x.comprar).length + ' urgentes).', 'ok');
 }
 
 /* ---------------- Stock y compras ---------------- */
@@ -742,7 +772,7 @@ async function verLotes(medId) {
   const an = await analisis(), a = an.mapa[medId] || {};
   modal(m.nombre_comercial || 'Lotes', `<p class="muted" style="margin-top:0">${esc(m.principio_activo || '')} · mínimo ${num(m.stock_minimo)} · consumo ${dec(a.prom || 0, 0)} por mes · cobertura ${cobertTxt(a)}</p>
     <div class="tw">${tabla(['Lote', 'Caduca', 'Ingresó', 'Disponible', 'Costo unitario', 'Factura', ''],
-    l.map(x => [esc(x.lote), `${fdate(x.fecha_caducidad)} <span class="chip sem-${x.semaforo}">${x.dias_para_caducar < 0 ? 'Vencido' : x.dias_para_caducar + ' d'}</span>`,
+    l.map(x => [esc(x.lote), `${fdate(x.fecha_caducidad)} <span class="chip sem-${x.semaforo}">${dLab(x.dias_para_caducar, true)}</span>`,
       fdate(x.fecha_ingreso), `<td class="num">${num(x.cantidad_disponible)} / ${num(x.cantidad_ingresada)}</td>`,
     `<td class="num">${money4(x.precio_unitario)}${m.contenido > 1 ? `<div class="mini">${money4(x.precio_unitario / m.contenido)} por ${esc(m.unidad_medida)}</div>` : ''}</td>`,
     esc(x.factura_numero || '—'),
@@ -793,7 +823,7 @@ async function vPrecios() {
       ${CAT.med.map(m => `<option value="${m.id}">${esc(m.nombre_comercial)} · ${esc(m.principio_activo)} ${esc(m.concentracion || '')}</option>`).join('')}
     </select></div>
     <div class="card"><div class="hd"><h2>Comparativo de cotizaciones</h2>
-      <span class="mini">precio unitario con IVA incluido</span></div>
+      <span class="mini">precio unitario con IVA incluido, del periodo vigente de cada medicamento</span></div>
       <div class="tw" style="max-height:560px;overflow:auto">${conCot.length ? tabla(['Medicamento', 'Proveedores', 'Mejor precio', 'Precio más alto', 'Diferencia', 'A comprar', 'Ahorro', ''],
       conCot.map(c => [`<b>${esc(c.f.nombre_comercial)}</b><div class="mini">${esc(c.f.principio_activo)}</div>`,
       `<td class="num">${c.orden.length}</td>`,
@@ -815,6 +845,12 @@ async function verPrecios(medId) {
   const { data } = await sb.from('v_lotes').select('*').eq('medicamento_id', medId).order('fecha_ingreso');
   const l = (data || []).filter(x => x.factura_numero);
   const orden = f.cotizaciones.slice().sort((a, b) => a.precio - b.precio), mejor = orden[0];
+  const porPeriodo = {};
+  (f.historial_precios || []).forEach(c => {
+    const p = porPeriodo[c.periodo];
+    if (!p || c.precio < p.precio) porPeriodo[c.periodo] = c;
+  });
+  const previos = Object.values(porPeriodo).sort((a, b) => (a.fecha || '') < (b.fecha || '') ? -1 : 1);
   const ultimo = l.length ? Number(l[l.length - 1].precio_unitario) : (mejor ? mejor.precio : 0);
   const ahorro = mejor ? Math.max(0, (ultimo - mejor.precio) * (f.cajas || 0)) : 0;
   $('#detallePrecio').innerHTML = `<div class="card"><div class="hd"><h2>${esc(f.nombre_comercial)}</h2>
@@ -826,12 +862,18 @@ async function verPrecios(medId) {
       : kpi('Consumo mensual', dec(f.prom, 0), 'promedio del período')}
         ${kpi('Ahorro potencial', money(ahorro), `si compra ${num(f.cajas || 0)} al mejor proveedor`, ahorro > 0 ? 'var(--vigente)' : '')}
       </div>
-      ${orden.length ? `<h3 style="margin:20px 0 8px">Cotizaciones recibidas</h3>
+      ${orden.length ? `<h3 style="margin:20px 0 8px">Cotizaciones de ${esc(f.periodo_cotizacion || 'el periodo vigente')}</h3>
       <div class="tw">${tabla(['Proveedor', 'Período', 'Cantidad ofertada', 'Precio de lista', 'IVA', 'Precio con IVA', 'Diferencia'],
         orden.map(c => [`<b>${esc(c.proveedor)}</b>${c === mejor ? ' <span class="chip sem-vigente">mejor precio</span>' : ''}`,
           esc(c.periodo), `<td class="num">${num(c.cantidad)}</td>`, `<td class="num">${money4(c.lista)}</td>`,
         `<td class="num">${dec(c.iva, 0)}%</td>`, `<td class="num"><b>${money4(c.precio)}</b></td>`,
         `<td class="num">${c === mejor ? '—' : '+' + dec((c.precio - mejor.precio) / mejor.precio * 100) + '%'}</td>`]))}</div>` : ''}
+      ${previos.length ? `<h3 style="margin:20px 0 8px">Cómo cambió el precio entre periodos</h3>
+      <div class="tw">${tabla(['Periodo', 'Proveedor', 'Precio con IVA', 'Variación'],
+        previos.map((c, i) => [esc(c.periodo), esc(c.proveedor), `<td class="num">${money4(c.precio)}</td>`,
+          i === 0 ? '<span class="mini">—</span>'
+            : `<td class="num">${c.precio === previos[i-1].precio ? 'igual'
+                : (c.precio > previos[i-1].precio ? '+' : '−') + dec(Math.abs(c.precio - previos[i-1].precio) / previos[i-1].precio * 100) + '%'}</td>`]))}</div>` : ''}
       ${l.length > 1 ? `<h3 style="margin:20px 0 8px">Evolución del costo unitario</h3>
       ${gLinea(l.map(x => ({ l: fdate(x.fecha_ingreso).slice(0, 5), v: Number(x.precio_unitario) })), { fmt: money4 })}` : ''}
       ${l.length ? `<h3 style="margin:20px 0 8px">Compras registradas</h3>
@@ -860,10 +902,11 @@ async function vCaducidades() {
   const { data } = await sb.from('v_lotes').select('*').gt('cantidad_disponible', 0).order('fecha_caducidad');
   const todo = data || [];
   const pinta = () => {
-    const f = fCad === 'todos' ? todo : todo.filter(l => l.semaforo === fCad);
+    const f = (fCad === 'todos' ? todo : todo.filter(l => l.semaforo === fCad))
+      .slice().sort((a, b) => (a.dias_para_caducar ?? 1e9) - (b.dias_para_caducar ?? 1e9));
     $('#tblCad').innerHTML = tabla(['Medicamento', 'Lote', 'Caduca', 'Días', 'Unidades', 'Valor', 'Proveedor'],
       f.map(l => [`<b>${esc(l.nombre_comercial)}</b><div class="mini">${esc(l.principio_activo)}</div>`, esc(l.lote), fdate(l.fecha_caducidad),
-      `<span class="chip sem-${l.semaforo}">${l.dias_para_caducar < 0 ? 'Vencido hace ' + Math.abs(l.dias_para_caducar) + ' d' : l.dias_para_caducar + ' días'}</span>`,
+      `<span class="chip sem-${l.semaforo}">${dLab(l.dias_para_caducar)}</span>`,
       `<td class="num">${num(l.cantidad_disponible)}</td>`, `<td class="num">${money(l.valor)}</td>`, esc(l.proveedor || '—')]));
     document.querySelectorAll('#tblCad tbody tr').forEach((tr, i) => {
       const s = f[i] && f[i].semaforo; if (s === 'critico' || s === 'vencido' || s === 'alerta') tr.className = 'row-' + s;
@@ -873,7 +916,7 @@ async function vCaducidades() {
   $('#view').innerHTML = head('Semáforo de caducidades', 'Cada lote clasificado por los días que le quedan. Los tramos críticos avisan al administrador y a gerencia.',
     (puede(['admin', 'farmacia']) ? `<button class="btn pri" onclick="revisarCaducidades()">Generar alertas</button>` : '') +
     `<button class="btn" onclick="expCad()">Exportar</button>`) +
-    `<div class="filters">${['todos', 'vencido', 'critico', 'alerta', 'proximo', 'vigente'].map(k =>
+    `<div class="filters">${['todos', 'vencido', 'critico', 'alerta', 'proximo', 'vigente', 'sin_fecha'].map(k =>
       `<button class="btn sm" onclick="fCad='${k}';window._p()">${k === 'todos' ? 'Todos (' + todo.length + ')' : SEM_LAB[k] + ' (' + cuenta(k) + ')'}</button>`).join('')}
     </div><div class="card"><div class="tw" id="tblCad"></div></div>`;
   window._p = pinta; window._cad = todo; pinta();
@@ -1042,7 +1085,7 @@ async function verFactura(id) {
   modal('Factura ' + f.numero, `<p class="muted" style="margin-top:0">${esc(f.proveedores ? f.proveedores.nombre : '')} · emitida ${fdate(f.fecha_factura)} · ingresada ${fdate(f.fecha_ingreso)}</p>
     <div class="tw">${tabla(['Medicamento', 'Lote', 'Caducidad', 'Cantidad', 'Disponible', 'Precio de lista', 'IVA', 'Costo final', 'Subtotal'],
     (l || []).map(x => [`${esc(x.nombre_comercial)}<div class="mini">${esc(x.principio_activo)}</div>`, esc(x.lote),
-      `${fdate(x.fecha_caducidad)} <span class="chip sem-${x.semaforo}">${x.dias_para_caducar < 0 ? 'Vencido' : x.dias_para_caducar + ' d'}</span>`,
+      `${fdate(x.fecha_caducidad)} <span class="chip sem-${x.semaforo}">${dLab(x.dias_para_caducar, true)}</span>`,
     `<td class="num">${num(x.cantidad_ingresada)}</td>`, `<td class="num">${num(x.cantidad_disponible)}</td>`,
     `<td class="num">${money4(x.precio_lista || x.precio_unitario)}</td>`, `<td class="num">${x.iva_pct || 0}%</td>`,
     `<td class="num">${money4(x.precio_unitario)}</td>`, `<td class="num">${money(x.cantidad_ingresada * x.precio_unitario)}</td>`]))}</div>
@@ -1481,10 +1524,12 @@ async function vCatalogo() {
     sb.from('servicios').select('*').order('nombre')]);
   const med = m.data || [], prov = p.data || [], srv = s.data || [];
   const q = catQ.toLowerCase();
-  const medF = med.filter(x => !q || (x.nombre_comercial + ' ' + (x.nombre_oficial || '') + ' ' + x.principio_activo + ' ' + (x.codigo || '')).toLowerCase().includes(q));
+  const medF = med.filter(x => !q || (x.nombre_comercial + ' ' + (x.nombre_oficial || '') + ' ' + x.principio_activo + ' ' + (x.codigo || '') + ' ' + (x.laboratorio || '')).toLowerCase().includes(q));
   const cuerpo = catTab === 'med'
-    ? tabla(['Código', 'Nombre comercial', 'Principio activo', 'Presentación', 'Unidad', 'Stock mínimo', 'Estado', ''],
-      medF.map(x => [esc(x.codigo || '—'), `<b>${esc(x.nombre_comercial)}</b>${x.nombre_oficial && x.nombre_oficial !== x.nombre_comercial ? `<div class="mini">${esc(x.nombre_oficial)}</div>` : ''}`, esc(x.principio_activo) + ' ' + esc(x.concentracion || ''),
+    ? tabla(['Código', 'Nombre comercial', 'Laboratorio', 'Principio activo', 'Presentación', 'Unidad', 'Stock mínimo', 'Estado', ''],
+      medF.map(x => [esc(x.codigo || '—'), `<b>${esc(x.nombre_comercial)}</b>${x.nombre_oficial && x.nombre_oficial !== x.nombre_comercial ? `<div class="mini">${esc(x.nombre_oficial)}</div>` : ''}${x.observaciones ? `<div class="mini" style="color:var(--alerta)">${esc(x.observaciones)}</div>` : ''}`,
+      `${esc(x.laboratorio || '—')}${x.registro_sanitario ? `<div class="mini">RS ${esc(x.registro_sanitario)}</div>` : ''}`,
+      esc(x.principio_activo) + ' ' + esc(x.concentracion || ''),
       `${esc([x.forma, x.presentacion].filter(Boolean).join(' · ') || '—')}${x.unidades_empaque > 1 ? `<div class="mini">caja de ${num(x.unidades_empaque)}</div>` : ''}`,
       `${esc(x.unidad_medida || 'unidad')}${x.contenido > 1 ? `<div class="mini">${num(x.contenido)} por envase</div>` : ''}`,
       `<td class="num">${num(x.stock_minimo)}</td>`,
@@ -1513,6 +1558,8 @@ function editMed(x) {
   x = x || {};
   modal(x.id ? 'Editar medicamento' : 'Nuevo medicamento', `<div class="grid g2">
     <div style="grid-column:1/-1"><label class="f">Nombre oficial del listado</label><input id="mOfi" value="${esc(x.nombre_oficial || '')}"></div>
+    <div><label class="f">Laboratorio</label><input id="mLab" value="${esc(x.laboratorio || '')}"></div>
+    <div><label class="f">Registro sanitario</label><input id="mReg" value="${esc(x.registro_sanitario || '')}"></div>
     <div><label class="f">Nombre comercial</label><input id="mNom" value="${esc(x.nombre_comercial || '')}"></div>
     <div><label class="f">Principio activo</label><input id="mPri" value="${esc(x.principio_activo || '')}"></div>
     <div><label class="f">Concentración</label><input id="mCon" value="${esc(x.concentracion || '')}" placeholder="500 mg"></div>
@@ -1526,6 +1573,8 @@ function editMed(x) {
     <div><label class="f">Stock mínimo</label><input id="mMin" type="number" min="0" value="${x.stock_minimo || 0}"></div>
     ${x.id ? `<div><label class="f">Estado</label><select id="mAct"><option value="1" ${x.activo ? 'selected' : ''}>Activo</option><option value="0" ${!x.activo ? 'selected' : ''}>Inactivo</option></select></div>` : ''}
     </div>
+    <div style="margin-top:12px"><label class="f">Observaciones y decisiones del comité</label>
+      <textarea id="mObs" rows="2">${esc(x.observaciones || '')}</textarea></div>
     <p class="mini" style="margin-top:12px">El <b>contenido por envase</b> permite calcular el costo por ml o cc: para el sevoflurano, elija unidad «ml» y contenido 250 si el frasco trae 250 ml. El stock se sigue contando por envases.</p>`,
     `<button class="btn" onclick="cerrar()">Cancelar</button><button class="btn pri" onclick="guardarMed(${x.id || 'null'})">Guardar</button>`, '720px');
 }
@@ -1535,6 +1584,8 @@ async function guardarMed(id) {
     concentracion: $('#mCon').value.trim(), forma: $('#mFor').value.trim(), presentacion: $('#mPre').value.trim(),
     codigo: $('#mCod').value.trim() || null, unidad_medida: $('#mUni').value, contenido: Number($('#mCont').value || 1),
     unidades_empaque: Number($('#mEmp').value || 1), nombre_oficial: $('#mOfi').value.trim() || null,
+    laboratorio: $('#mLab').value.trim() || null, registro_sanitario: $('#mReg').value.trim() || null,
+    observaciones: $('#mObs').value.trim() || null,
     stock_minimo: Number($('#mMin').value || 0)
   };
   if ($('#mAct')) d.activo = $('#mAct').value === '1';
@@ -1673,7 +1724,6 @@ async function guardarUsuario(id) {
 sb.auth.onAuthStateChange((e) => { if (e === 'SIGNED_OUT') location.reload(); });
 iniciar().catch(e => { console.error(e); $('#login').classList.remove('hide'); });
 
-</script>
 </script>
 </body>
 </html>
