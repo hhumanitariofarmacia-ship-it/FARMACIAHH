@@ -294,7 +294,64 @@ const SUPABASE_ANON = "sb_publishable_L81DUCPvzvjkEbFr_j9r9A_2mTZcVuF";
 </script>
 <script>
 /* ===================== FarmaciaHH v2 · lógica ===================== */
-const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON);
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON, {
+  auth: {
+    /* sessionStorage y no localStorage: al cerrar el navegador la sesión se
+       pierde y el sistema vuelve a pedir la clave. Recargar la misma pestaña
+       no obliga a entrar de nuevo. */
+    storage: (() => { try { window.sessionStorage.setItem('_t', '1'); window.sessionStorage.removeItem('_t'); return window.sessionStorage; } catch (e) { return undefined; } })(),
+    persistSession: true, autoRefreshToken: true, detectSessionInUrl: false
+  }
+});
+
+/* ---------------- Cierre por inactividad ----------------
+   A los 30 minutos sin usar el sistema la sesión se cierra sola. Dos minutos
+   antes aparece un aviso con la opción de seguir trabajando, para que nadie
+   pierda lo que está escribiendo. El reloj se guarda en sessionStorage: si la
+   pestaña queda en segundo plano el navegador frena los temporizadores, y al
+   volver se comprueba el tiempo transcurrido de verdad. */
+const INACTIVIDAD_MIN = 30, AVISO_MIN = 2;
+let avisoAbierto = false, relojInactividad = null;
+function marcarActividad() {
+  if (avisoAbierto) return;
+  try { sessionStorage.setItem('ultima_actividad', String(Date.now())); } catch (e) { }
+}
+function minutosInactivo() {
+  let t = 0;
+  try { t = Number(sessionStorage.getItem('ultima_actividad') || 0); } catch (e) { }
+  return t ? (Date.now() - t) / 60000 : 0;
+}
+function vigilarInactividad() {
+  marcarActividad();
+  ['mousedown', 'keydown', 'wheel', 'touchstart', 'click'].forEach(ev =>
+    document.addEventListener(ev, marcarActividad, { passive: true, capture: true }));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) revisarInactividad(); });
+  clearInterval(relojInactividad);
+  relojInactividad = setInterval(revisarInactividad, 15000);
+}
+function revisarInactividad() {
+  if (!ME) return;
+  const m = minutosInactivo();
+  if (m >= INACTIVIDAD_MIN) return cerrarPorInactividad();
+  if (m >= INACTIVIDAD_MIN - AVISO_MIN && !avisoAbierto) avisarInactividad();
+}
+function avisarInactividad() {
+  avisoAbierto = true;
+  modal('¿Sigue ahí?', `<p style="margin:0">Por seguridad, el sistema cierra la sesión a los
+    ${INACTIVIDAD_MIN} minutos sin actividad. Quedan menos de ${AVISO_MIN} minutos.</p>
+    <p class="mini">Lo que tenga a medio escribir en una ventana abierta se pierde al cerrarse la sesión.</p>`,
+    `<button class="btn" onclick="salir()">Cerrar sesión ahora</button>
+     <button class="btn pri" onclick="seguirTrabajando()">Seguir trabajando</button>`, '460px');
+}
+function seguirTrabajando() {
+  avisoAbierto = false; cerrar(); marcarActividad();
+}
+async function cerrarPorInactividad() {
+  clearInterval(relojInactividad); avisoAbierto = false;
+  try { sessionStorage.setItem('cierre_por_inactividad', '1'); } catch (e) { }
+  await sb.auth.signOut();
+  location.reload();
+}
 let ME = null, CAT = { med: [], srv: [], prov: [] }, NOTIF = [], LEIDAS = new Set(), VIEW = 'dashboard';
 let LINES = [], ANALISIS = null;
 
@@ -417,7 +474,16 @@ async function doAuth() {
   } catch (e) { aviso(e.message); }
   b.disabled = false; b.textContent = 'Entrar';
 }
-async function salir() { await sb.auth.signOut(); location.reload(); }
+async function salir() {
+  clearInterval(relojInactividad);
+  try { sessionStorage.removeItem('ultima_actividad'); } catch (e) { }
+  await sb.auth.signOut(); location.reload();
+}
+function avisoDeCierre() {
+  let p = null;
+  try { p = sessionStorage.getItem('cierre_por_inactividad'); sessionStorage.removeItem('cierre_por_inactividad'); } catch (e) { }
+  if (p) $('#authMsg').innerHTML = `<div class="msg aviso">Se cerró la sesión por ${INACTIVIDAD_MIN} minutos sin actividad. Vuelva a entrar.</div>`;
+}
 
 /* ---------------- Clave personal ---------------- */
 function validarClave(p1, p2) {
@@ -482,7 +548,7 @@ const NAV = [
 ];
 async function iniciar() {
   const { data: { user } } = await sb.auth.getUser();
-  if (!user) { $('#login').classList.remove('hide'); $('#app').classList.add('hide'); return; }
+  if (!user) { $('#login').classList.remove('hide'); $('#app').classList.add('hide'); avisoDeCierre(); return; }
   const { data: perfil, error } = await sb.from('usuarios').select('*').eq('id', user.id).maybeSingle();
   if (error || !perfil) { await sb.auth.signOut(); $('#authMsg').innerHTML = '<div class="msg err">Su perfil no está habilitado. Contacte al administrador.</div>'; $('#login').classList.remove('hide'); return; }
   if (!perfil.activo) { await sb.auth.signOut(); $('#authMsg').innerHTML = '<div class="msg err">Su cuenta está desactivada.</div>'; $('#login').classList.remove('hide'); return; }
@@ -498,7 +564,8 @@ async function iniciar() {
   $('#whoRole').textContent = ROL_LAB[perfil.rol] + (perfil.servicio ? ' · ' + perfil.servicio : '');
   $('#nav').innerHTML = NAV.filter(n => n.g || puede(n.r))
     .map(n => n.g ? `<div class="sep">${n.g}</div>` : `<a data-k="${n.k}" onclick="go('${n.k}')"><span class="ic">${n.i}</span>${n.t}</a>`).join('');
-  await Promise.all([cargarCatalogos(), cargarNotificaciones()]);
+  vigilarInactividad();
+  await Promise.all([cargarCatalogos(), cargarNotificaciones(), cargarEquivalencias()]);
   go(puede(['licenciada']) ? 'solicitudes' : 'dashboard');
   setInterval(cargarNotificaciones, 120000);
 }
@@ -1103,7 +1170,7 @@ async function vDespachos() {
   const d = data || [];
   const opera = puede(['admin', 'farmacia', 'auxiliar']);
   $('#view').innerHTML = head('Despachos a servicios', 'Las salidas descuentan del lote que caduca primero. Puede registrarlas una por una o cargar el archivo CSV del día completo.',
-    (opera ? `<button class="btn pri" onclick="importarCSV()">Cargar CSV del día</button><button class="btn" onclick="nuevoDespacho()">Nuevo despacho</button>` : '') +
+    (opera ? `<button class="btn pri" onclick="importarDescargos()">Cargar descargos (PDF)</button><button class="btn" onclick="nuevoDespacho()">Nuevo despacho</button>` : '') +
     `<button class="btn" onclick="expDesp()">Exportar</button>`) +
     `<div class="card"><div class="tw">${d.length ? tabla(['Despacho', 'Servicio', 'Entregado a', 'Fecha', 'Valor', 'Despachó', ''],
       d.map(x => [`<b>${esc(x.numero)}</b>${x.anulado ? ' <span class="chip sem-vencido">Anulado</span>' : ''}`,
@@ -1200,103 +1267,516 @@ async function anular(id) {
 }
 
 /* ---------------- Carga de despachos por CSV ---------------- */
-function importarCSV() {
-  modal('Cargar despachos del día', `
-    <p style="margin-top:0" class="muted">El archivo debe tener una fila por medicamento entregado, con estas columnas (el orden no importa):</p>
-    <div class="tw"><table class="lines"><thead><tr><th>servicio</th><th>codigo</th><th>medicamento</th><th>cantidad</th><th>entregado_a</th></tr></thead>
-      <tbody><tr><td>Emergencia</td><td>MED-001</td><td>Paracetamol 500 mg</td><td>200</td><td>Lcda. Carmen Ortiz</td></tr></tbody></table></div>
-    <p class="mini">Basta con <b>servicio</b>, <b>cantidad</b> y una forma de identificar el medicamento: código, nombre comercial o principio activo. Acepta separadores «;» «,» o tabulación.</p>
-    <div class="grid g2" style="margin-top:14px">
-      <div><label class="f">Archivo CSV</label><input type="file" id="csvFile" accept=".csv,.txt" onchange="leerArchivoCSV(event)"></div>
-      <div><label class="f">o pegue aquí el contenido</label><textarea id="csvTexto" rows="3" placeholder="servicio;codigo;cantidad"></textarea></div>
-    </div>
-    <button class="btn" style="margin-top:10px" onclick="procesarCSV()">Revisar contenido</button>
-    <button class="btn sm" style="margin-top:10px" onclick="plantillaCSV()">Descargar plantilla</button>
-    <div id="csvPrev" style="margin-top:14px"></div>`,
-    `<button class="btn" onclick="cerrar()">Cancelar</button><button class="btn pri hide" id="btnCsv" onclick="confirmarCSV()">Cargar despachos</button>`, '900px');
-}
-function plantillaCSV() {
-  csv('plantilla_despachos', [['servicio', 'codigo', 'medicamento', 'cantidad', 'entregado_a'],
-  ['Emergencia', 'MED-001', 'Paracetamol 500 mg', '200', 'Lcda. Carmen Ortiz'],
-  ['UCI', 'MED-004', 'Ceftriaxona 1 g', '30', 'Lcda. Silvia Jara']]);
-}
-function leerArchivoCSV(ev) {
-  const f = ev.target.files[0]; if (!f) return;
-  const r = new FileReader();
-  r.onload = () => { $('#csvTexto').value = r.result; procesarCSV(); };
-  r.readAsText(f, 'utf-8');
-}
 function normaliza(s) { return (s || '').toString().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim(); }
-let MAPA_SRV = {};
-function mapearServicio(nombre, id) { MAPA_SRV[normaliza(nombre)] = id; procesarCSV(); }
-function procesarCSV() {
-  const txt = ($('#csvTexto').value || '').trim();
-  if (!txt) return toast('Cargue un archivo o pegue el contenido.', 'err');
-  const lineas = txt.split(/\r?\n/).filter(l => l.trim());
-  const sep = (lineas[0].match(/;/g) || []).length >= (lineas[0].match(/,/g) || []).length ? (lineas[0].includes(';') ? ';' : (lineas[0].includes('\t') ? '\t' : ',')) : ',';
-  const enc = lineas[0].split(sep).map(h => normaliza(h).replace(/["']/g, ''));
-  const col = (...nombres) => enc.findIndex(h => nombres.some(n => h === n || h.includes(n)));
-  const iSrv = col('servicio', 'area', 'destino'), iCant = col('cantidad', 'cant', 'unidades'),
-    iCod = col('codigo', 'cod'), iMed = col('medicamento', 'nombre', 'producto', 'descripcion', 'principio'),
-    iQuien = col('entregado', 'recibe', 'responsable');
-  if (iSrv < 0 || iCant < 0 || (iCod < 0 && iMed < 0))
-    return $('#csvPrev').innerHTML = `<div class="msg err">No se reconocen las columnas. Se necesitan al menos «servicio», «cantidad» y «codigo» o «medicamento».</div>`;
-  const filas = [], errores = [], sinSrv = new Set();
-  lineas.slice(1).forEach((ln, i) => {
-    const c = ln.split(sep).map(x => x.replace(/^["']|["']$/g, '').trim());
-    if (!c.filter(Boolean).length) return;
-    const nSrv = normaliza(c[iSrv]);
-    const alias = MAPA_SRV[nSrv];
-    const srv = (alias ? CAT.srv.find(s => s.id === Number(alias)) : null)
-      || CAT.srv.find(s => normaliza(s.nombre) === nSrv)
-      || CAT.srv.find(s => normaliza(s.nombre).includes(nSrv) && nSrv.length > 2)
-      || CAT.srv.find(s => nSrv.includes(normaliza(s.nombre)) && nSrv.length > 2);
-    const cod = iCod >= 0 ? normaliza(c[iCod]) : '', nom = iMed >= 0 ? normaliza(c[iMed]) : '';
-    let med = cod ? CAT.med.find(m => normaliza(m.codigo) === cod) : null;
-    if (!med && nom) med = CAT.med.find(m => normaliza(m.nombre_comercial) === nom)
-      || CAT.med.find(m => normaliza(m.nombre_comercial + ' ' + m.concentracion) === nom)
-      || CAT.med.find(m => normaliza(m.principio_activo) === nom)
-      || CAT.med.find(m => nom.includes(normaliza(m.nombre_comercial)) || normaliza(m.nombre_comercial).includes(nom));
-    const cant = Math.round(Number((c[iCant] || '').replace(',', '.')) || 0);
-    const fila = { linea: i + 2, servicio: srv, med, cantidad: cant, quien: iQuien >= 0 ? c[iQuien] : '', crudo: { srv: c[iSrv], med: c[iMed] || c[iCod] } };
-    if (!srv) { errores.push(`Línea ${fila.linea}: servicio «${c[iSrv]}» no existe en el catálogo.`); sinSrv.add(c[iSrv]); }
-    else if (!med) errores.push(`Línea ${fila.linea}: medicamento «${c[iMed] || c[iCod]}» no encontrado.`);
-    else if (!cant || cant <= 0) errores.push(`Línea ${fila.linea}: cantidad inválida.`);
-    else filas.push(fila);
-  });
-  window._csv = filas;
-  const equivalencias = [...sinSrv].map(n => `<div class="equiv"><span>${esc(n)}</span>
-    <select onchange="mapearServicio('${esc(n)}',this.value)"><option value="">— asignar a —</option>
-      ${CAT.srv.map(s => `<option value="${s.id}">${esc(s.nombre)}</option>`).join('')}</select></div>`).join('');
-  $('#csvPrev').innerHTML = `
-    ${equivalencias ? `<div class="msg ok" style="background:var(--paper);color:var(--ink-2)">
-      <b>Los nombres de servicio del archivo no coinciden con el catálogo.</b> Indique a qué servicio corresponde cada uno y se recordará durante esta carga.
-      <div class="equivs">${equivalencias}</div></div>` : ''}
-    ${errores.length ? `<div class="msg err"><b>${errores.length} línea(s) no se podrán cargar:</b><br>${errores.slice(0, 8).map(esc).join('<br>')}${errores.length > 8 ? '<br>…' : ''}</div>` : ''}
-    ${filas.length ? `<div class="msg ok">${filas.length} línea(s) listas, agrupadas en ${new Set(filas.map(f => f.servicio.id)).size} despacho(s) por servicio.</div>
-    <div class="tw" style="max-height:260px;overflow:auto">${tabla(['Servicio', 'Medicamento', 'Cantidad', 'Entregado a'],
-      filas.map(f => [esc(f.servicio.nombre), `${esc(f.med.nombre_comercial)}<div class="mini">${esc(f.med.principio_activo)}</div>`,
-      `<td class="num">${num(f.cantidad)}</td>`, esc(f.quien || '—')]))}</div>` : ''}`;
-  $('#btnCsv').classList.toggle('hide', !filas.length);
-}
-async function confirmarCSV() {
-  const filas = window._csv || []; if (!filas.length) return;
-  const b = $('#btnCsv'); b.disabled = true; b.textContent = 'Cargando…';
-  const grupos = {};
-  filas.forEach(f => {
-    grupos[f.servicio.id] = grupos[f.servicio.id] || { srv: f.servicio, quien: f.quien, items: {} };
-    grupos[f.servicio.id].items[f.med.id] = (grupos[f.servicio.id].items[f.med.id] || 0) + f.cantidad;
-  });
-  let ok = 0; const fallos = [];
-  for (const g of Object.values(grupos)) {
-    const items = Object.entries(g.items).map(([m, c]) => ({ medicamento_id: Number(m), cantidad: c }));
-    const { error } = await sb.rpc('registrar_despacho', {
-      p_servicio_id: g.srv.id, p_entregado_a: g.quien || null, p_observaciones: 'Carga automática desde CSV', p_solicitud_id: null, p_items: items });
-    if (error) fallos.push(g.srv.nombre + ': ' + error.message); else ok++;
+const clave = s => (s || '').toString().toUpperCase().normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '').replace(/[^A-Z0-9]/g, '');
+
+/* Separa una línea respetando el texto entre comillas. */
+function partirLinea(ln, sep) {
+  const out = []; let act = '', dentro = false;
+  for (let i = 0; i < ln.length; i++) {
+    const c = ln[i];
+    if (c === '"') { if (dentro && ln[i + 1] === '"') { act += '"'; i++; } else dentro = !dentro; }
+    else if (c === sep && !dentro) { out.push(act); act = ''; }
+    else act += c;
   }
-  ANALISIS = null; cargarNotificaciones();
-  if (fallos.length) { $('#csvPrev').innerHTML = `<div class="msg err"><b>${ok} despacho(s) cargados. No se pudo con:</b><br>${fallos.map(esc).join('<br>')}</div>`; b.disabled = false; b.textContent = 'Cargar despachos'; }
-  else { cerrar(); toast(`${ok} despacho(s) cargados desde el archivo.`, 'ok'); go('despachos'); }
+  out.push(act);
+  return out.map(x => x.trim());
+}
+function detectarSep(lineas) {
+  const m = lineas.slice(0, 40).join('\n');
+  const cuenta = c => (m.split(c).length - 1);
+  if (cuenta('\t') > 3) return '\t';
+  if (cuenta('|') > 3) return '|';
+  if (cuenta(';') > 3) return ';';
+  return ',';
+}
+/* Índice de búsqueda del catálogo, por todas las formas en que puede venir
+   escrito un medicamento en el reporte del hospital. */
+function indiceMedicamentos() {
+  const ix = new Map();
+  const add = (k, m) => { if (k && k.length > 3 && !ix.has(k)) ix.set(k, m); };
+  CAT.med.forEach(m => {
+    const of = m.nombre_oficial || '';
+    add(clave(of), m);
+    add(clave(m.nombre_comercial), m);
+    add(clave(m.codigo), m);
+    add(clave(of.replace(/\([^()]*\)\s*$/, '')), m);
+    const par = of.match(/\(([^()]*)\)\s*$/);
+    if (par) add(clave(par[1]), m);
+    add(clave((m.principio_activo || '') + (m.concentracion || '')), m);
+  });
+  return ix;
+}
+function buscarMedicamento(texto, ix) {
+  if (!texto) return null;
+  const k = clave(texto);
+  const ap = EQUIV.medicamento[k];
+  if (ap) { const m = CAT.med.find(x => x.id === Number(ap)); if (m) return m; }
+  if (ix.has(k)) return ix.get(k);
+  const sinPar = clave(texto.replace(/\([^()]*\)\s*$/, ''));
+  if (ix.has(sinPar)) return ix.get(sinPar);
+  const par = texto.match(/\(([^()]*)\)\s*$/);
+  if (par && ix.has(clave(par[1]))) return ix.get(clave(par[1]));
+  let mejor = null, largo = 0;
+  ix.forEach((m, kk) => {
+    if (kk.length > 9 && kk.length > largo && (k.indexOf(kk) >= 0 || kk.indexOf(k) >= 0)) { largo = kk.length; mejor = m; }
+  });
+  return mejor;
+}
+function buscarServicio(nombre) {
+  const n = normaliza(nombre);
+  if (!n) return null;
+  const ap = EQUIV.servicio[clave(nombre)];
+  return (ap ? CAT.srv.find(s => s.id === Number(ap)) : null)
+    || CAT.srv.find(s => normaliza(s.nombre) === n)
+    || CAT.srv.find(s => clave(s.nombre) === clave(n))
+    || CAT.srv.find(s => n.length > 3 && normaliza(s.nombre).indexOf(n) >= 0)
+    || CAT.srv.find(s => n.length > 3 && n.indexOf(normaliza(s.nombre)) >= 0);
+}
+
+
+/* ============================================================
+   CARGA DE PEDIDOS Y DESCARGOS DESDE LOS PDF DEL HOSPITAL
+
+   Dos documentos, generados por el sistema del hospital:
+     · «Reporte de egresos por sub-bodega» → el pedido del servicio,
+       que es lo que consumió en las últimas 24 horas.
+     · «Transferencia de botica a subbodega» → el despacho real,
+       lo que bodega entregó, que no siempre es lo que se pidió.
+
+   El PDF no guarda filas sino textos con su posición. Se reconstruyen
+   las filas agrupando por la coordenada vertical y se reconocen las
+   columnas por la posición de sus encabezados. Lo que no se empareja
+   se pregunta una vez y queda aprendido en la tabla de equivalencias.
+   ============================================================ */
+const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.min.js';
+const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.worker.min.js';
+let _pdfjs = null;
+function cargarPdfJs() {
+  if (_pdfjs) return _pdfjs;
+  _pdfjs = new Promise((ok, mal) => {
+    if (window.pdfjsLib) return ok(window.pdfjsLib);
+    const s = document.createElement('script');
+    s.src = PDFJS_URL;
+    s.onload = () => window.pdfjsLib ? ok(window.pdfjsLib) : mal(new Error('No se pudo iniciar el lector de PDF.'));
+    s.onerror = () => mal(new Error('No se pudo descargar el lector de PDF. Revise la conexión.'));
+    document.head.appendChild(s);
+  }).then(async lib => {
+    /* El worker tiene que servirse desde el mismo origen: se descarga y se
+       convierte en un blob local. Si no se puede, se sigue sin worker. */
+    try {
+      const r = await fetch(PDFJS_WORKER);
+      const txt = await r.text();
+      lib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([txt], { type: 'text/javascript' }));
+    } catch (e) { lib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; }
+    return lib;
+  });
+  return _pdfjs;
+}
+async function itemsPDF(buffer) {
+  const lib = await cargarPdfJs();
+  const doc = await lib.getDocument({ data: buffer }).promise;
+  const out = [];
+  for (let p = 1; p <= doc.numPages; p++) {
+    const pg = await doc.getPage(p);
+    const tc = await pg.getTextContent();
+    tc.items.forEach(i => {
+      const t = (i.str || '').trim();
+      if (!t) return;
+      const x0 = i.transform[4], y = i.transform[5];
+      out.push({ pag: p, x0, x1: x0 + (i.width || 0), y: -y, t });
+    });
+  }
+  return out;
+}
+/* Agrupa los textos en filas por su altura en la página. */
+function agruparFilas(items, tol) {
+  tol = tol || 3;
+  const o = items.slice().sort((a, b) => a.pag - b.pag || a.y - b.y || a.x0 - b.x0);
+  const fs = []; let act = null;
+  o.forEach(i => {
+    if (act && i.pag === act.pag && Math.abs(i.y - act.y) <= tol) act.it.push(i);
+    else { act = { pag: i.pag, y: i.y, it: [i] }; fs.push(act); }
+  });
+  fs.forEach(f => f.it.sort((a, b) => a.x0 - b.x0));
+  return fs;
+}
+/* Une los textos contiguos de una misma celda, que el PDF puede partir,
+   sin salirse de los límites de la columna. */
+function unirCelda(items, d0, d1) {
+  const out = [];
+  items.forEach(i => {
+    const dentro = x => x >= d0 && x < d1;
+    const u = out[out.length - 1];
+    if (u && dentro(i.x0) && dentro(u.x0) && i.x0 - u.x1 < 12) { u.t += ' ' + i.t; u.x1 = i.x1; }
+    else out.push({ ...i });
+  });
+  return out;
+}
+function valorEtiqueta(filas, re) {
+  for (const f of filas) {
+    for (let j = 0; j < f.it.length; j++) {
+      const m = f.it[j].t.match(re);
+      if (!m) continue;
+      if (m[1] && m[1].trim()) return m[1].trim();
+      const part = [];
+      for (let z = j + 1; z < f.it.length; z++) {
+        if (/:\s*$/.test(f.it[z].t)) break;
+        part.push(f.it[z].t);
+      }
+      if (part.length) return part.join(' ').trim();
+    }
+  }
+  return null;
+}
+const soloFecha = t => { const m = (t || '').match(/\d{1,2}\/\d{1,2}\/\d{2,4}(\s+\d{1,2}:\d{2})?/); return m ? m[0] : null; };
+function fechaISO(t) {
+  const f = soloFecha(t); if (!f) return null;
+  const m = f.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?/);
+  if (!m) return null;
+  const a = m[3].length === 2 ? '20' + m[3] : m[3];
+  return `${a}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}T${(m[4] || '12').padStart(2, '0')}:${m[5] || '00'}:00`;
+}
+function analizarPDF(items) {
+  const filas = agruparFilas(items);
+  const cabTxt = items.slice(0, 60).map(i => i.t).join(' ').toUpperCase();
+  const tipo = cabTxt.indexOf('TRANSFERENCIA DE BOTICA') >= 0 ? 'despacho'
+    : (cabTxt.indexOf('EGRESOS POR SUB') >= 0 ? 'pedido' : null);
+
+  /* Los encabezados de columna se repiten en cada página y marcan dónde
+     empieza el detalle: todo lo que esté por encima es cabecera o título. */
+  const hdr = {};
+  filas.forEach(f => {
+    if (hdr[f.pag]) return;
+    const c = f.it.find(i => /^Cantidad:?$/i.test(i.t));
+    if (!c) return;
+    const ord = f.it.slice().sort((x, y) => x.x0 - y.x0);
+    const di = ord.findIndex(i => /^Descripci[oó]n:?$/i.test(i.t));
+    const sig = di >= 0 && di + 1 < ord.length ? ord[di + 1] : null;
+    hdr[f.pag] = { y: f.y, cant: c,
+      d0: di >= 0 ? ord[di].x0 - 30 : 0,
+      d1: sig ? sig.x0 - 25 : c.x0 - 20 };
+  });
+  const alguno = Object.values(hdr)[0] || null;
+
+  const lineas = [];
+  let prev = null;
+  filas.forEach(f => {
+    const h = hdr[f.pag] || alguno;
+    if (!h) return;
+    if (hdr[f.pag] && f.y <= h.y + 1) return;        // la propia fila de encabezados
+    if (!hdr[f.pag] && f.y <= h.y) return;           // página sin encabezados: mismo corte
+    const it = unirCelda(f.it, h.d0, h.d1);
+    let desc = null, largo = 0;
+    it.forEach(i => {
+      const letras = (i.t.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || []).length;
+      if (letras >= 4 && i.x0 >= h.d0 && i.x0 < h.d1 && i.t.length > largo) { largo = i.t.length; desc = i; }
+    });
+    let cant = null, cerca = 1e9;
+    it.forEach(i => {
+      if (!/^-?[\d.,]+$/.test(i.t)) return;
+      const d = Math.abs(i.x1 - h.cant.x1);
+      if (d < 30 && d < cerca) { cerca = d; cant = i; }
+    });
+    if (desc && cant) {
+      const v = parseFloat(cant.t.replace(',', '.'));
+      if (!isFinite(v) || v <= 0) return;
+      prev = { desc: desc.t, bruto: v, x0: desc.x0 };
+      lineas.push(prev);
+    } else if (prev && !cant && desc && Math.abs(desc.x0 - prev.x0) < 3) {
+      prev.desc = (prev.desc + ' ' + desc.t).trim();
+    } else if (prev && !cant) {
+      const sigue = it.find(i => Math.abs(i.x0 - prev.x0) < 3 && i.x0 >= h.d0 && i.x0 < h.d1);
+      if (sigue) prev.desc = (prev.desc + ' ' + sigue.t).trim();
+    }
+  });
+  return { tipo, cab: {
+    destino: valorEtiqueta(filas, /^(?:BODEGA|Destino)\s*:?\s*(.*)$/i),
+    fecha: fechaISO(valorEtiqueta(filas, /^Fecha\s*:\s*(.*)$/i)),
+    desde: fechaISO(valorEtiqueta(filas, /^Desde\s*:?\s*(.*)$/i)),
+    hasta: fechaISO(valorEtiqueta(filas, /^Hasta\s*:?\s*(.*)$/i)),
+    numero: valorEtiqueta(filas, /^N[úu]mero\s*:?\s*(.*)$/i),
+    recibe: valorEtiqueta(filas, /^Recibido por\s*:?\s*(.*)$/i),
+    entrega: valorEtiqueta(filas, /^Entregado por\s*:?\s*(.*)$/i)
+  }, lineas };
+}
+
+/* ---- equivalencias aprendidas ---- */
+let EQUIV = { medicamento: {}, servicio: {} };
+async function cargarEquivalencias() {
+  const { data } = await sb.from('equivalencias').select('*');
+  EQUIV = { medicamento: {}, servicio: {} };
+  (data || []).forEach(e => { if (EQUIV[e.tipo]) EQUIV[e.tipo][e.clave] = e.destino_id; });
+}
+async function aprenderEquivalencia(tipo, texto, destino) {
+  if (!destino) return;
+  const k = clave(texto);
+  EQUIV[tipo][k] = Number(destino);
+  const { error } = await sb.from('equivalencias').upsert(
+    { tipo, clave: k, texto, destino_id: Number(destino), creado_por: ME.id },
+    { onConflict: 'tipo,clave' });
+  if (error) toast('La equivalencia se usa ahora, pero no se pudo guardar: ' + error.message, 'err');
+  procesarDocumento();
+}
+
+/* ---- diálogo de carga ---- */
+let DOC = null;   // { modo, origen, tipo, cab, lineas, servicio, listos, pendientes }
+function importarPedido() { abrirCarga('pedido'); }
+function importarDescargos() { abrirCarga('despacho'); }
+function abrirCarga(modo) {
+  DOC = { modo, origen: null };
+  const esPedido = modo === 'pedido';
+  modal(esPedido ? 'Cargar pedido de un servicio' : 'Cargar descargos de farmacia', `
+    <p style="margin-top:0" class="muted">${esPedido
+      ? 'El <b>Reporte de egresos por sub-bodega</b> de un servicio: lo que consumió en las últimas 24 horas, que es la base de su pedido.'
+      : 'La <b>Transferencia de botica a subbodega</b>: lo que bodega entregó realmente, que no siempre coincide con lo pedido.'}
+      Suba el PDF tal como lo genera el sistema del hospital; también sirve el mismo reporte exportado como «Delimited».</p>
+    <div class="grid g2">
+      <div><label class="f">1 · Servicio</label>
+        <select id="docSrv" onchange="elegirServicio(this.value)">
+          <option value="">— lo tomo del documento —</option>
+          ${CAT.srv.map(s => `<option value="${s.id}">${esc(s.nombre)}</option>`).join('')}
+        </select>
+        <div class="mini">Si lo deja así, el sistema usa la bodega que indica el propio documento y avisa si no la reconoce.</div></div>
+      <div><label class="f">2 · Archivo PDF o delimitado</label>
+        <input type="file" id="docFile" accept=".pdf,.csv,.txt,.tsv,.prn" onchange="leerArchivoDoc(event)">
+        <div class="mini">o pegue el contenido de un archivo delimitado:</div>
+        <textarea id="csvTexto" rows="1" oninput="DOC.origen='texto';procesarDocumento()"></textarea></div>
+    </div>
+    <div id="docPrev" style="margin-top:14px"></div>`,
+    `<button class="btn" onclick="cerrar()">Cancelar</button>
+     <button class="btn pri hide" id="btnDoc" onclick="confirmarDocumento()">${esPedido ? 'Registrar pedido' : 'Registrar despacho'}</button>`, '940px');
+}
+function elegirServicio(id) {
+  DOC.servicioManual = id ? CAT.srv.find(s => s.id === Number(id)) : null;
+  if (DOC.lineas || DOC.listos) procesarDocumento();
+}
+/* Cuando la bodega del documento no existe como servicio, se crea sin salir
+   de aquí: es el caso de ENFERMERIA, que los reportes nombran siempre. */
+async function crearServicioDeBodega(nombre) {
+  if (!nombre) return;
+  const { error } = await sb.from('servicios').insert({ nombre });
+  if (error) return err(error);
+  await cargarCatalogos();
+  const s = CAT.srv.find(x => clave(x.nombre) === clave(nombre));
+  if (s) {
+    const sel = $('#docSrv');
+    if (sel) sel.innerHTML = '<option value="">— lo tomo del documento —</option>' +
+      CAT.srv.map(x => `<option value="${x.id}" ${x.id === s.id ? 'selected' : ''}>${esc(x.nombre)}</option>`).join('');
+    DOC.servicioManual = s;
+  }
+  toast('Servicio «' + nombre + '» creado.', 'ok');
+  procesarDocumento();
+}
+function leerArchivoDoc(ev) {
+  const f = ev.target.files[0]; if (!f) return;
+  $('#docPrev').innerHTML = '<div class="empty">Leyendo el archivo…</div>';
+  if (/\.pdf$/i.test(f.name)) {
+    const r = new FileReader();
+    r.onload = async () => {
+      try {
+        DOC.items = await itemsPDF(new Uint8Array(r.result));
+        DOC.origen = 'pdf'; DOC.archivo = f.name;
+        procesarDocumento();
+      } catch (e) { $('#docPrev').innerHTML = `<div class="msg err">${esc(e.message || 'No se pudo leer el PDF.')}</div>`; }
+    };
+    r.onerror = () => $('#docPrev').innerHTML = '<div class="msg err">No se pudo abrir el archivo.</div>';
+    r.readAsArrayBuffer(f);
+  } else {
+    const r = new FileReader();
+    r.onload = () => { $('#csvTexto').value = r.result; DOC.origen = 'texto'; DOC.archivo = f.name; procesarDocumento(); };
+    r.readAsText(f, 'utf-8');
+  }
+}
+function procesarDocumento() {
+  if (!DOC) return;
+  const ix = indiceMedicamentos();
+  let an = null;
+  if (DOC.origen === 'pdf') an = analizarPDF(DOC.items || []);
+  else {
+    const txt = ($('#csvTexto').value || '').trim();
+    if (!txt) { $('#docPrev').innerHTML = ''; return; }
+    an = analizarDelimitado(txt);
+  }
+  if (!an || !an.lineas.length) {
+    $('#docPrev').innerHTML = `<div class="msg err">No se reconocieron líneas de medicamentos.
+      Confirme que es el reporte del sistema del hospital y que no está escaneado.</div>`;
+    $('#btnDoc').classList.add('hide'); return;
+  }
+  DOC.tipo = an.tipo; DOC.cab = an.cab; DOC.lineas = an.lineas;
+  DOC.servicioDoc = buscarServicio(an.cab.destino);
+  DOC.servicio = DOC.servicioManual || DOC.servicioDoc;
+  const listos = {}, pendientes = new Map(), redondeos = [];
+  an.lineas.forEach(l => {
+    const cantidad = Math.max(1, Math.round(l.bruto));
+    if (Math.abs(cantidad - l.bruto) > 0.001) redondeos.push({ desc: l.desc, bruto: l.bruto, cantidad });
+    const med = buscarMedicamento(l.desc, ix);
+    if (med) {
+      if (listos[med.id]) listos[med.id].cantidad += cantidad;
+      else listos[med.id] = { med, cantidad };
+    } else {
+      const k = clave(l.desc);
+      if (pendientes.has(k)) pendientes.get(k).cantidad += cantidad;
+      else pendientes.set(k, { texto: l.desc, cantidad });
+    }
+  });
+  DOC.listos = Object.values(listos);
+  DOC.pendientes = [...pendientes.values()];
+  DOC.redondeos = redondeos;
+  pintarDocumento();
+}
+function pintarDocumento() {
+  const d = DOC, esPedido = d.modo === 'pedido';
+  const avisoTipo = d.tipo && ((esPedido && d.tipo !== 'pedido') || (!esPedido && d.tipo !== 'despacho'))
+    ? `<div class="msg err">Este documento parece una <b>${d.tipo === 'pedido' ? 'consulta de egresos' : 'transferencia de bodega'}</b>
+       y lo está cargando como ${esPedido ? 'pedido' : 'despacho'}. Revise antes de continuar.</div>` : '';
+  const fechaDoc = esPedido ? (d.cab.hasta || d.cab.fecha) : (d.cab.fecha || d.cab.hasta);
+  $('#docPrev').innerHTML = `
+    <div class="msg ok" style="background:var(--primary-l);color:var(--primary-d)">
+      ${d.cab.numero ? `Transferencia <b>${esc(d.cab.numero)}</b> · ` : ''}
+      Bodega de destino <b>${esc(d.cab.destino || 'sin identificar')}</b>
+      ${d.cab.desde ? ` · del ${fdt(d.cab.desde)}` : ''}${d.cab.hasta ? ` al ${fdt(d.cab.hasta)}` : (d.cab.fecha ? ` · ${fdt(d.cab.fecha)}` : '')}
+      ${d.cab.recibe ? `<br>Recibe: ${esc(d.cab.recibe)}` : ''}${d.cab.entrega ? ` · Entrega: ${esc(d.cab.entrega)}` : ''}
+    </div>
+    ${avisoTipo}
+    ${avisoServicio(d)}
+    <div style="margin-bottom:12px;max-width:340px"><label class="f">Fecha que se registrará</label>
+      <input id="docFecha" type="datetime-local" value="${fechaDoc ? fechaDoc.slice(0, 16) : ''}">
+      <div class="mini">Tomada del documento. ${esPedido ? '' : 'Con ella el consumo queda en el mes que corresponde.'}</div></div>
+    ${d.redondeos.length ? `<div class="msg aviso"><b>${d.redondeos.length} cantidad(es) con decimales se redondearon:</b>
+      ${d.redondeos.slice(0, 4).map(r => esc(r.desc.slice(0, 40)) + ': ' + dec(r.bruto, 2) + ' → ' + r.cantidad).join(' · ')}</div>` : ''}
+    ${d.pendientes.length ? `<div class="msg aviso">
+      <b>${d.pendientes.length} medicamento(s) no están en el catálogo.</b> Indique a cuál corresponde cada uno
+      y quedará aprendido para las próximas cargas; los que deje sin asignar no se registran.
+      <div class="equivs" style="margin-top:8px">${d.pendientes.map(p => `<div class="equiv">
+        <span style="min-width:300px">${esc(p.texto)} <b>(${num(p.cantidad)})</b></span>
+        <select onchange="aprenderEquivalencia('medicamento', ${JSON.stringify(p.texto).replace(/"/g, '&quot;')}, this.value)">
+          <option value="">— sin asignar —</option>
+          ${CAT.med.map(m => `<option value="${m.id}">${esc(m.nombre_comercial)} · ${esc(m.principio_activo)}</option>`).join('')}
+        </select></div>`).join('')}</div></div>` : ''}
+    ${d.listos.length ? `<div class="msg ok">${d.listos.length} medicamento(s) reconocidos.</div>
+      <div class="tw" style="max-height:300px;overflow:auto">${tabla(['Medicamento', 'Cantidad', esPedido ? 'Stock' : 'Disponible'],
+      d.listos.map(x => [`${esc(x.med.nombre_comercial)}<div class="mini">${esc(x.med.principio_activo)}</div>`,
+      `<td class="num"><b>${num(x.cantidad)}</b></td>`, `<td class="num" id="disp-${x.med.id}">—</td>`]))}</div>` : ''}`;
+  $('#btnDoc').classList.toggle('hide', !(d.listos.length && d.servicio));
+  mostrarDisponibles(d.listos);
+}
+/* El servicio es el dato que más caro sale equivocado: si un despacho se
+   carga al servicio que no es, el consumo de los dos queda falseado y de ahí
+   salen las compras. Por eso el sistema compara siempre lo elegido a mano
+   contra lo que dice el documento. */
+function avisoServicio(d) {
+  const bod = d.cab.destino || '';
+  if (!d.servicio) {
+    return `<div class="msg err"><b>La bodega del documento es «${esc(bod)}» y no existe como servicio.</b>
+      Créela aquí mismo, o elija arriba a cuál corresponde y quedará aprendida.
+      ${bod ? `<div style="margin-top:8px"><button class="btn sm pri" onclick="crearServicioDeBodega('${esc(bod)}')">Crear el servicio «${esc(bod)}»</button></div>` : ''}</div>`;
+  }
+  if (d.servicioManual && d.servicioDoc && d.servicioManual.id !== d.servicioDoc.id) {
+    return `<div class="msg err"><b>Cuidado: usted eligió ${esc(d.servicioManual.nombre)} y el documento dice «${esc(bod)}»,
+      que corresponde a ${esc(d.servicioDoc.nombre)}.</b> Si continúa, el movimiento queda registrado en
+      ${esc(d.servicioManual.nombre)}. Revise que sea el archivo correcto.</div>`;
+  }
+  if (d.servicioManual && !d.servicioDoc) {
+    return `<div class="msg aviso">Se registrará en <b>${esc(d.servicioManual.nombre)}</b>, elegido por usted.
+      El documento dice «${esc(bod)}».
+      ${bod ? `<button class="btn sm" style="margin-left:8px" onclick="aprenderEquivalencia('servicio', ${JSON.stringify(bod).replace(/"/g, '&quot;')}, ${d.servicioManual.id})">Recordar esta equivalencia</button>` : ''}</div>`;
+  }
+  return `<div class="msg ok">Se registrará en <b>${esc(d.servicio.nombre)}</b>, según la bodega del documento.</div>`;
+}
+async function mostrarDisponibles(listos) {
+  if (!listos.length) return;
+  const { data } = await sb.from('v_stock').select('medicamento_id,stock');
+  const mapa = Object.fromEntries((data || []).map(s => [s.medicamento_id, s.stock]));
+  listos.forEach(x => {
+    const td = document.getElementById('disp-' + x.med.id);
+    if (!td) return;
+    const s = mapa[x.med.id] || 0;
+    td.textContent = num(s);
+    td.style.color = s >= x.cantidad ? '' : 'var(--vencido)';
+  });
+}
+async function confirmarDocumento() {
+  const d = DOC;
+  if (!d || !d.listos.length || !d.servicio) return;
+  const b = $('#btnDoc'); b.disabled = true; b.textContent = 'Registrando…';
+  const items = d.listos.map(x => ({ medicamento_id: x.med.id, cantidad: x.cantidad }));
+  const fecha = $('#docFecha').value ? new Date($('#docFecha').value).toISOString() : null;
+  const ref = [d.cab.numero ? 'Transferencia ' + d.cab.numero : null,
+  d.archivo ? 'archivo ' + d.archivo : null].filter(Boolean).join(' · ');
+  try {
+    if (d.modo === 'pedido') {
+      const obs = ['Pedido de ' + (d.cab.destino || d.servicio.nombre),
+      d.cab.desde ? 'consumo del ' + fdt(d.cab.desde) + ' al ' + fdt(d.cab.hasta || d.cab.desde) : null]
+        .filter(Boolean).join(' · ');
+      const { error } = await sb.rpc('crear_solicitud', {
+        p_servicio_id: d.servicio.id, p_observaciones: obs, p_items: items, p_fecha: fecha });
+      if (error) throw error;
+      toast('Pedido registrado.', 'ok'); cerrar(); go('solicitudes');
+    } else {
+      const { data: pend } = await sb.from('solicitudes').select('id,numero')
+        .eq('servicio_id', d.servicio.id).eq('estado', 'PENDIENTE')
+        .order('creado_en', { ascending: false }).limit(1);
+      const sol = (pend && pend[0]) ? pend[0].id : null;
+      const { error } = await sb.rpc('registrar_despacho', {
+        p_servicio_id: d.servicio.id, p_entregado_a: d.cab.recibe || null,
+        p_observaciones: ref || 'Carga desde documento del hospital',
+        p_solicitud_id: sol, p_items: items, p_fecha: fecha });
+      if (error) throw error;
+      ANALISIS = null;
+      toast(sol ? 'Despacho registrado y pedido cerrado.' : 'Despacho registrado.', 'ok');
+      cerrar(); cargarNotificaciones(); go('despachos');
+    }
+  } catch (e) {
+    err(e); b.disabled = false;
+    b.textContent = d.modo === 'pedido' ? 'Registrar pedido' : 'Registrar despacho';
+  }
+}
+/* El mismo reporte exportado como «Delimited» se lee con la misma lógica. */
+function analizarDelimitado(txt) {
+  const lineas = txt.split(/\r?\n/).filter(l => l.trim());
+  const sep = detectarSep(lineas);
+  const cab = { destino: null, fecha: null, desde: null, hasta: null, numero: null, recibe: null, entrega: null };
+  const etiqueta = (campos, re, k) => {
+    for (let j = 0; j < campos.length; j++) {
+      const m = campos[j].match(re); if (!m) continue;
+      if (m[1] && m[1].trim()) { cab[k] = m[1].trim(); return; }
+      for (let z = j + 1; z < campos.length; z++) if (campos[z] && campos[z].trim()) { cab[k] = campos[z].trim(); return; }
+    }
+  };
+  lineas.slice(0, 25).forEach(ln => {
+    const c = partirLinea(ln, sep).map(x => x.replace(/^["']|["']$/g, '').trim());
+    if (!cab.destino) etiqueta(c, /^(?:BODEGA|Destino)\s*:?\s*(.*)$/i, 'destino');
+    if (!cab.desde) etiqueta(c, /^Desde\s*:?\s*(.*)$/i, 'desde');
+    if (!cab.hasta) etiqueta(c, /^Hasta\s*:?\s*(.*)$/i, 'hasta');
+    if (!cab.fecha) etiqueta(c, /^Fecha\s*:\s*(.*)$/i, 'fecha');
+    if (!cab.numero) etiqueta(c, /^N[úu]mero\s*:?\s*(.*)$/i, 'numero');
+    if (!cab.recibe) etiqueta(c, /^Recibido por\s*:?\s*(.*)$/i, 'recibe');
+  });
+  ['fecha', 'desde', 'hasta'].forEach(k => { cab[k] = fechaISO(cab[k]); });
+  if (cab.destino) cab.destino = cab.destino.replace(/[:,;|"]+$/, '').trim();
+  const texto = lineas.slice(0, 6).join(' ').toUpperCase();
+  const tipo = texto.indexOf('TRANSFERENCIA') >= 0 ? 'despacho' : (texto.indexOf('EGRESOS') >= 0 ? 'pedido' : null);
+  const ruido = /^(reporte|bodega|desde|hasta|page|p.gina|total|usuario|fecha|hora|sub\s*-?\s*grupo|c.digo|cantidad|descripci|item|grupo|tipo|und|detalles)\b/i;
+  const lins = [];
+  lineas.forEach(ln => {
+    const t = ln.trim(); if (!t || ruido.test(t.replace(/^["']/, ''))) return;
+    const c = partirLinea(ln, sep).filter(x => x !== '');
+    if (c.length < 2) return;
+    let iDesc = -1, largo = 0;
+    c.forEach((x, j) => {
+      const letras = (x.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || []).length;
+      if (letras >= 8 && x.length > largo) { largo = x.length; iDesc = j; }
+    });
+    if (iDesc < 0) return;
+    let cant = 0;
+    for (let j = iDesc - 1; j >= 0; j--) if (/^\d+$/.test(c[j])) { cant = Number(c[j]); break; }
+    if (!cant) for (let j = iDesc + 1; j < c.length; j++) if (/^[\d.,]+$/.test(c[j])) { cant = parseFloat(c[j].replace(',', '.')); break; }
+    if (!cant) return;
+    lins.push({ desc: c[iDesc], bruto: cant });
+  });
+  return { tipo, cab, lineas: lins };
 }
 
 /* ---------------- Solicitudes ---------------- */
@@ -1304,7 +1784,8 @@ async function vSolicitudes() {
   const { data } = await sb.from('solicitudes').select('*, servicios(nombre), usuarios!solicitudes_solicitante_id_fkey(nombre)').order('creado_en', { ascending: false }).limit(200);
   const s = data || [], puedeDespachar = puede(['admin', 'farmacia', 'auxiliar']);
   $('#view').innerHTML = head('Solicitudes de los servicios', 'Las licenciadas piden lo que necesitan; farmacia revisa y despacha con un clic.',
-    `<button class="btn pri" onclick="nuevaSolicitud()">Nueva solicitud</button>`) +
+    `<button class="btn pri" onclick="importarPedido()">Cargar pedido (PDF)</button>
+     <button class="btn" onclick="nuevaSolicitud()">Nueva solicitud</button>`) +
     `<div class="card"><div class="tw">${s.length ? tabla(['Solicitud', 'Servicio', 'Solicitó', 'Fecha', 'Estado', ''],
       s.map(x => [`<b>${esc(x.numero)}</b>`, esc(x.servicios ? x.servicios.nombre : '—'), esc(x.usuarios ? x.usuarios.nombre : '—'), fdt(x.creado_en),
       `<span class="chip ${x.estado === 'PENDIENTE' ? 'sem-alerta' : x.estado === 'DESPACHADA' ? 'sem-vigente' : 'sem-vencido'}">${x.estado.charAt(0) + x.estado.slice(1).toLowerCase()}</span>`,
